@@ -140,20 +140,35 @@ done
 # G, H: the build secret (BuildKit secret mount); I: a bad secret id
 DUMMY="not-a-real-secret-$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
 build_result() { jq_ "$1/.result.json" 'd["jobs"]["build"]["result"]'; }
+# "ok" only when the command that produces the text worked, printed something, and the search of it ran and found
+# nothing. The text goes to a file first: in a pipe a failed command reads as "not found", and with pipefail a grep -q
+# that stops at an early match could read as "not found" too. A found value is a failure whatever the command returned.
+secret_absent() {  # $1 case  $2 what is searched  $3... the command that prints it
+  local id=$1 what=$2 out="$WORK/searched" made found
+  shift 2
+  "$@" > "$out"; made=$?
+  LC_ALL=C grep -aqF "$DUMMY" "$out"; found=$?
+  if [ $found = 0 ]; then bad "$id: the secret value is in $what"
+  elif [ $made != 0 ] || [ ! -s "$out" ]; then bad "$id: secret not checked: no complete copy of $what (exit $made)"
+  elif [ $found != 1 ]; then bad "$id: secret not checked: the search of $what failed (grep exit $found)"
+  else ok "$id: secret value not in $what"; fi
+}
+run_log() { cat "$1/.image-ci-run.log" && return "$2"; }  # $1 case dir  $2 the runner's exit status
 if docker buildx version >/dev/null 2>&1; then
   SHA_G=$(newsha); G="$WORK/G"
-  run image-build-secret "$G" "$SHA_G" pull_request refs/pull/1/merge false "$DUMMY" || bad "G: runner error"
+  run image-build-secret "$G" "$SHA_G" pull_request refs/pull/1/merge false "$DUMMY"; RAN_G=$?
+  [ $RAN_G = 0 ] || bad "G: runner error"
   [ "$(build_result "$G")" = success ] && ok "G: build with a build secret passes" || bad "G: build failed: $(tail -8 "$G/.image-ci-run.log")"
   LEN=$(docker run --rm "$IMAGE:sha-$SHA_G" cat /secret-length 2>/dev/null)
   [ "$LEN" = "${#DUMMY}" ] && ok "G: the build stage read the secret (length $LEN)" || bad "G: secret length in the build '$LEN', want ${#DUMMY}"
   cid=$(docker create "$IMAGE:sha-$SHA_G" true 2>/dev/null)
   if [ -n "$cid" ]; then
-    docker export "$cid" | LC_ALL=C grep -aqF "$DUMMY" && bad "G: the secret value is in the final image's files" || ok "G: secret value not in the final image's files"
+    secret_absent G "the final image's files" docker export "$cid"
     docker rm "$cid" >/dev/null 2>&1
   else bad "G: could not create a container from the image"; fi
-  docker image inspect "$IMAGE:sha-$SHA_G" | grep -qF "$DUMMY" && bad "G: the secret value is in the image config (env/labels)" || ok "G: secret value not in the image config"
-  docker history --no-trunc "$IMAGE:sha-$SHA_G" | grep -qF "$DUMMY" && bad "G: the secret value is in the image history" || ok "G: secret value not in the image history"
-  grep -qF "$DUMMY" "$G/.image-ci-run.log" && bad "G: the secret value was printed to the log" || ok "G: secret value not in the log"
+  secret_absent G "the image config" docker image inspect "$IMAGE:sha-$SHA_G"
+  secret_absent G "the image history" docker history --no-trunc "$IMAGE:sha-$SHA_G"
+  secret_absent G "the log" run_log "$G" "$RAN_G"
   SHA_H=$(newsha); H="$WORK/H"
   run image-build-secret "$H" "$SHA_H" pull_request refs/pull/1/merge false || bad "H: runner error"
   [ "$(build_result "$H")" = failure ] && ok "H: without the secret the fixture's build fails (G really used it)" || bad "H: build $(build_result "$H") without the secret"
@@ -163,11 +178,12 @@ else
   echo "skip  G/H: docker buildx not available here (BuildKit secret mounts need it); CI runs them"
 fi
 SHA_I=$(newsha); I="$WORK/I"
-run image-green "$I" "$SHA_I" pull_request refs/pull/1/merge false "$DUMMY" "aloma_token,src=/etc/hostname" || bad "I: runner error"
+run image-green "$I" "$SHA_I" pull_request refs/pull/1/merge false "$DUMMY" "aloma_token,src=/etc/hostname"; RAN_I=$?
+[ $RAN_I = 0 ] || bad "I: runner error"
 [ "$(build_result "$I")" = failure ] && grep -q "bad build-secret-id" "$I/.image-ci-run.log" \
   && ok "I: a bad build-secret-id is refused" || bad "I: bad build-secret-id not refused (build $(build_result "$I"))"
 docker image inspect "$IMAGE:sha-$SHA_I" >/dev/null 2>&1 && bad "I: an image was built" || ok "I: no image built"
-grep -qF "$DUMMY" "$I/.image-ci-run.log" && bad "I: the secret value was printed to the log" || ok "I: secret value not in the log"
+secret_absent I "the log" run_log "$I" "$RAN_I"
 
 [ $fail = 0 ] && echo "ALL PASSED" || echo "FAILED"
 exit $fail
